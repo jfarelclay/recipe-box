@@ -1,5 +1,5 @@
 // Offline cache for the Recipe Box app. Bump VERSION after changing any file.
-const VERSION = 'rb-v1.1.0';
+const VERSION = 'rb-v1.2.0';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icon.svg', './icon-180.png', './icon-192.png', './icon-512.png'];
 self.addEventListener('install', e => {
   // cache: 'reload' skips the browser's HTTP cache so a new version never caches old files

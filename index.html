@@ -129,7 +129,7 @@ footer summary{font-weight:700;cursor:pointer;min-height:36px}
 
 <script>
 {
-const APPV='1.1.0';
+const APPV='1.2.0';
 const $=i=>document.getElementById(i);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const main=$('main');
@@ -251,13 +251,21 @@ function readForm(){const lines=v=>v.split('\n').map(s=>s.trim()).filter(Boolean
    and a line of "---" marks where one screenshot ends and the next begins, so each is read on its own. */
 const H_ING=/^ingredients?\b[^.]{0,25}$/,H_STEP=/^(instructions|directions|method|steps|preparation|how to make it)\b[^.]{0,20}$/;
 const STEPNO=/^(step\s*)?\d{1,2}([.):]\s*|\s+(?=[A-Z]))/i;
+const JUNK=/ad ?ends|learn mo|\bad\s*[:(]|sponsored|advertis|all rights reserved|member fdic|privacy policy|cookie|^(jump to|print|pin|save|rate|share|watch)\b.{0,12}(recipe|video)|^\d+\s+comments?$|^(by|published|updated|posted)\b.{0,60}$/i;
+const BULLET=/^\s*[•·●○◦\-*▢□☐]/,SECTION=l=>H_ING.test(l.trim().toLowerCase())||H_STEP.test(l.trim().toLowerCase());
+/* On a screenshot, text above the first "Ingredients" or "Instructions" heading is the blog intro,
+   byline and so on: keep only amounts, bullets and numbered steps from it. */
+function dropIntro(t){return t.split('\n---\n').map(c=>{const L=c.split('\n'),i=L.findIndex(SECTION);if(i<1)return c;
+  return [...L.slice(0,i).filter(l=>/^title:|^(serves|servings|yield|makes)\b|\b(total|cook|prep) time\b/i.test(l.trim())||BULLET.test(l)||QRE.test(l.trim())||/^(step\s*)?\d{1,2}[.):]\s/i.test(l.trim())),...L.slice(i)].join('\n')}).join('\n---\n')}
 function parseText(t,ocr){
   const out={title:'',ingredients:[],steps:[],servings:'',time:''};
   let mode='',blank=true,numbered=false,paras=[],any=false;
   const push=(arr,s,join)=>{if(join&&arr.length)arr[arr.length-1]+=' '+s;else arr.push(s)};
+  if(ocr)t=dropIntro(t);
   for(const raw of t.split('\n')){
     if(ocr&&raw.trim()==='---'){mode='';blank=true;continue}
-    const bullet=/^\s*[•·●○◦\-*▢□☐]/.test(raw);
+    const tm=raw.match(/^\s*title:\s*(.+)/i);if(tm){out.title=out.title||tm[1].trim();continue}
+    const bullet=BULLET.test(raw);
     const l=raw.replace(/^[\s•·●○◦\-*▢□☐]+/,'').replace(/^[oO0e©@]\s+(?=[\d½⅓⅔¼¾⅛])/,'').trim();
     if(!l){blank=true;continue}
     const low=l.toLowerCase(),wasBlank=blank;blank=false;
@@ -290,7 +298,7 @@ function parseText(t,ocr){
 function cleanOCR(t){let source='';
   const lines=t.split('\n').map(s=>{
     s=s.replace(/\|(?=[a-z])/g,'I').replace(/[|_~]+/g,' ').replace(/\s{2,}/g,' ').trim();
-    s=s.replace(/^(\[\]|\[1\]|\[1(?=[\d%½¼¾⅓⅔ ])|[□☐▢]|HE\))\s*/,'• ');
+    s=s.replace(/^(\(0(?=\s)|\(O(?=\s)|\[\]|\[1\]|\[1(?=[\d%½¼¾⅓⅔ ])|[□☐▢]|HE\))\s*/,'• ');
     s=s.replace(/^(•\s)?%\s?/,'$1½ ').replace(/[\s©<>¢@~+=«»]+$/,'');
     return s}).filter(s=>{
     if(!s)return true;
@@ -298,11 +306,32 @@ function cleanOCR(t){let source='';
     if(/^\d{1,2}[:.]\d{2}\b/.test(s)&&letters<6)return false;
     const dom=s.match(/^(?:https?:\/\/)?(?:www\.)?([a-z0-9-]+\.(?:com|net|org|co|co\.uk|ca|blog|io|recipes|kitchen))(\/\S*)?$/i);
     if(dom){source=source||dom[1].toLowerCase();return false}
-    if(/ad ?ends|learn mo|\bad\s*[:(]|sponsored|advertis|all rights reserved|member fdic|privacy policy|cookie/i.test(s))return false;
+    if(JUNK.test(s))return false;
     if((s.match(/[^\w\s.,'’()½¼¾⅓⅔-]/g)||[]).length>letters/3)return false;
     if(letters>=3&&s===s.toUpperCase()&&!H_ING.test(s.toLowerCase())&&!H_STEP.test(s.toLowerCase()))return false;
     return letters>=3}).join('\n').replace(/\n{3,}/g,'\n\n').trim();
   return {text:lines,source}}
+/* The page heading is the biggest text on screen. Each line's size is the smaller of the reader's row
+   height and its middle word's height, so an icon or a circled step number beside a line doesn't inflate it.
+   A heading is 1.4–3.5× the body text (bigger than that is usually an ad), and a heading that wraps
+   onto a second line is joined back up. Returns {title, lines (as read), ratio} or null. */
+function headingOf(lines){
+  const tidy=s=>{s=s.replace(/\|(?=[a-z])/g,'I').replace(/[|_~]+/g,' ').replace(/\s{2,}/g,' ').trim().replace(/[\s©<>¢@~+=«»:,;-]+$/,'');
+    return s===s.toUpperCase()?s.toLowerCase().replace(/\b[a-z]/g,c=>c.toUpperCase()):s};
+  const L=(lines||[]).map(l=>{const hs=(l.words||[]).map(w=>w.bbox.y1-w.bbox.y0).sort((a,b)=>a-b);
+    const h=Math.min(l.rowAttributes?.row_height||Infinity,hs[hs.length>>1]||Infinity);
+    return {raw:l.text.trim(),t:tidy(l.text),h,c:l.confidence}}).filter(l=>isFinite(l.h)&&l.raw);
+  const letters=s=>(s.match(/[a-z]/gi)||[]).length;
+  const body=L.filter(l=>letters(l.t)>=12).map(l=>l.h).sort((a,b)=>a-b);if(body.length<3)return null;
+  const med=body[body.length>>1];
+  const ok=l=>l.c>=70&&letters(l.t)>=3&&l.t.length<=70&&l.h>=med*1.4&&l.h<=med*3.5&&!SECTION(l.t)&&!QRE.test(l.t)
+    &&!JUNK.test(l.t)&&!/\b[a-z0-9-]+\.(com|net|org|co|ca|blog)\b/i.test(l.t)&&!/^\d{1,2}[:.]\d{2}/.test(l.t)
+    &&(l.t.match(/[^\w\s.,'’&()!?-]/g)||[]).length<=letters(l.t)/4;
+  let b=-1;L.forEach((l,i)=>{if(ok(l)&&(b<0||l.h>L[b].h))b=i});if(b<0)return null;
+  let s=b,e=b;const near=l=>l&&ok(l)&&Math.abs(l.h-L[b].h)<=L[b].h*.15;
+  while(e-b<2&&near(L[e+1]))e++;while(b-s<2&&near(L[s-1]))s--;
+  const part=L.slice(s,e+1);
+  return {title:part.map(l=>l.t).join(' '),lines:part.map(l=>l.raw),ratio:L[b].h/med}}
 /* ---------- end import parsing ---------- */
 
 /* ---------- screenshots: on-device text recognition (Tesseract.js) ---------- */
@@ -322,13 +351,17 @@ async function prep(file){const bmp=await createImageBitmap(file);const k=bmp.wi
 function ocrStatus(m,busy){S.ocr=m;ocrBusy=!!busy;const e=$('ocrMsg');if(e)e.textContent=m;document.querySelector('.fbtn')?.setAttribute('aria-disabled',ocrBusy)}
 async function readShots(files){files=[...files].filter(f=>f.type.startsWith('image/'));if(!files.length||ocrBusy)return;
   if(S.view==='edit'&&$('fT'))S.draft=readForm();
-  const out=[];let n=0,source='';
+  const out=[];let n=0,source='',head=null;
   ocrLog=m=>{if(m.status==='recognizing text')ocrStatus('Reading screenshot '+n+' of '+files.length+'… '+Math.round(m.progress*100)+'%',true)};
   try{ocrStatus('Getting the text reader ready… the first time takes a few seconds',true);const w=await ocrWorker();
     for(const f of files){n++;ocrStatus('Reading screenshot '+n+' of '+files.length+'…',true);const {data}=await w.recognize(await prep(f));
-      const c=cleanOCR(data.text);if(c.text)out.push(c.text);source=source||c.source}
+      /* take the heading's lines out of the text so they aren't read again as an ingredient or step */
+      const h=headingOf(data.lines);let txt=data.text;
+      if(h){for(const r of h.lines)txt=txt.replace(r,'');if(!head||h.ratio>head.ratio)head=h}
+      const c=cleanOCR(txt);if(c.text)out.push(c.text);source=source||c.source}
+    if(head&&!/^\s*title:/im.test(S.paste||''))out[0]='Title: '+head.title+'\n'+(out[0]||'');
   }catch(e){ocrStatus(navigator.onLine?'Couldn’t read that image. Try a clearer screenshot.':'Couldn’t load the text reader. Connect to the internet the first time you use it.');return}
-  if(!out.length){ocrStatus('No text found in those screenshots.');return}
+  if(!out.join('').trim()){ocrStatus('No text found in those screenshots.');return}
   S.paste=[S.paste,...out].filter(Boolean).join('\n---\n');S.pasteOCR=true;
   if(S.view!=='edit')return;
   const p=parseText(S.paste,true)||{};

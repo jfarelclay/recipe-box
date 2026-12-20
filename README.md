@@ -14,3 +14,4 @@ All recipes are stored on the device (localStorage). Use **Back up or restore â†
 **Screenshots:** Add recipe â†’ Read from screenshots reads text on the phone with Tesseract.js
 (loaded from jsDelivr the first time, about 10 MB with the English data, then cached). Pick several
 screenshots at once for recipes that span more than one screen; the order doesn't matter.
+The title comes from the page heading (the largest text on screen) when a screenshot shows it.
