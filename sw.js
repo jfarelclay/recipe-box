@@ -1,5 +1,5 @@
 // Offline cache for the Recipe Box app. Bump VERSION after changing any file.
-const VERSION = 'rb-v1.0.0';
+const VERSION = 'rb-v1.1.0';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icon.svg', './icon-180.png', './icon-192.png', './icon-512.png'];
 self.addEventListener('install', e => {
   // cache: 'reload' skips the browser's HTTP cache so a new version never caches old files
@@ -21,8 +21,8 @@ self.addEventListener('fetch', e => {
     return;
   }
   // Fonts and icons: cache first.
-  if (url.origin === location.origin || /fonts\.(googleapis|gstatic)\.com$/.test(url.hostname)) {
-    e.respondWith(caches.match(req).then(hit => hit || fetch(req).then(r => {
+  if (url.origin === location.origin || /^(fonts\.(googleapis|gstatic)\.com|cdn\.jsdelivr\.net)$/.test(url.hostname)) {
+    e.respondWith(caches.match(req).then(hit => hit || fetch(req).then(r => { if (!r.ok) return r;
       const c = r.clone(); caches.open(VERSION).then(x => x.put(req, c)); return r;
     })));
   }

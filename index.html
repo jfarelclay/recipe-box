@@ -91,6 +91,11 @@ ol.st li.done{opacity:.45;text-decoration:line-through}
 @media(max-width:600px){.row3{grid-template-columns:minmax(0,1fr)}}
 .paste{border:2px dashed var(--red);border-radius:16px;padding:14px}
 .paste summary{font-weight:700;cursor:pointer;min-height:32px}
+.fbtn{position:relative;display:inline-flex;align-items:center;min-height:44px;border-radius:999px;border:2px solid var(--red);background:var(--red);color:#fff;padding:0 16px;font-weight:600;cursor:pointer}
+.fbtn:focus-within{outline:3px solid var(--yel);outline-offset:2px}
+.fbtn input{position:absolute;opacity:0;width:1px;height:1px}
+.fbtn[aria-disabled=true]{opacity:.6;pointer-events:none}
+#ocrMsg{min-height:1.5em;margin:0}
 textarea{min-height:140px;resize:vertical}
 /* grocery */
 .gl{list-style:none;padding:0;margin:0;max-width:700px}
@@ -103,7 +108,7 @@ textarea{min-height:140px;resize:vertical}
 footer{margin-top:40px;border-top:2px solid var(--line);padding-top:16px}
 footer details{max-width:760px}
 footer summary{font-weight:700;cursor:pointer;min-height:36px}
-.toast{position:fixed;left:50%;bottom:calc(20px + var(--sb));transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 18px;border-radius:999px;font-weight:600;opacity:0;pointer-events:none;transition:opacity .2s}
+.toast{position:fixed;left:50%;width:max-content;max-width:calc(100vw - 32px);text-align:center;bottom:calc(20px + var(--sb));transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 18px;border-radius:999px;font-weight:600;opacity:0;pointer-events:none;transition:opacity .2s}
 .toast.on{opacity:1}
 </style>
 <main class="wrap" id="main"><p class="mute">Loading your recipes…</p></main>
@@ -124,7 +129,7 @@ footer summary{font-weight:700;cursor:pointer;min-height:36px}
 
 <script>
 {
-const APPV='1.0.0';
+const APPV='1.1.0';
 const $=i=>document.getElementById(i);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const main=$('main');
@@ -204,9 +209,11 @@ function vEdit(){
   return `<button class="back" data-a="cancel">‹ ${isNew?'Cancel':'Back to recipe'}</button>
   <h2 style="font-size:36px;margin-bottom:14px">${isNew?'Add a recipe':'Edit recipe'}</h2>
   <div class="ed">
-  ${isNew?`<details class="paste" open><summary>Paste a whole recipe</summary>
-    <p class="mute">Paste text copied from a website, note or message. I’ll split it into title, ingredients and steps, and you can tidy it below.</p>
-    <textarea id="pasteIn" placeholder="Paste the recipe here"></textarea>
+  ${isNew?`<details class="paste" open><summary>Import from screenshots or text</summary>
+    <p class="mute">Pick one or more screenshots of a recipe, in order, and the app reads the text from them. Or paste text copied from a website, note or message. It’s split into title, ingredients and steps for you to tidy below.</p>
+    <div class="acts"><label class="fbtn" aria-disabled="${ocrBusy}">📷 Read from screenshots<input type="file" id="shotIn" accept="image/*" multiple></label></div>
+    <p id="ocrMsg" class="mute" role="status">${esc(S.ocr||'')}</p>
+    <textarea id="pasteIn" placeholder="Or paste the recipe text here">${esc(S.paste||'')}</textarea>
     <div class="acts"><button data-a="parse">Fill in from text</button></div></details>`:''}
   <label>Title<input id="fT" value="${esc(d.title)}" autocomplete="off"></label>
   <div class="row3"><label>Servings<input id="fS" inputmode="decimal" value="${esc(d.servings)}"></label>
@@ -239,17 +246,101 @@ function readForm(){const lines=v=>v.split('\n').map(s=>s.trim()).filter(Boolean
   return {...S.draft,title:$('fT').value.trim(),servings:$('fS').value.trim(),time:$('fTm').value.trim(),
   tags:$('fTg').value.split(',').map(s=>s.trim().toLowerCase()).filter(Boolean),
   ingredients:lines($('fI').value),steps:lines($('fSt').value).map(s=>s.replace(/^(step\s*)?\d+[.):]\s*/i,'')),notes:$('fN').value.trim(),source:$('fSrc').value.trim()}}
-function parseText(t){
-  const L=t.split('\n').map(s=>s.replace(/^[\s•\-*▢□☐]+/,'').trim()).filter(Boolean);if(!L.length)return null;
-  const out={title:L[0],ingredients:[],steps:[],servings:'',time:''};let mode='';
-  for(const l of L.slice(1)){const low=l.toLowerCase();
-    if(/^ingredients?:?$/.test(low)){mode='i';continue}
-    if(/^(instructions|directions|method|steps|preparation):?$/.test(low)){mode='s';continue}
-    let m;if(!out.servings&&(m=low.match(/^(serves|servings|yield|makes)[:\s]+(\d+)/))){out.servings=m[2];continue}
-    if(!out.time&&(m=l.match(/^(total time|time|cook time)[:\s]+(.+)/i))){out.time=m[2];continue}
-    if(mode==='i')out.ingredients.push(l);else if(mode==='s')out.steps.push(l.replace(/^(step\s*)?\d+[.):]\s*/i,''));
-    else if(QRE.test(l)&&l.length<90)out.ingredients.push(l);else if(l.length>25)out.steps.push(l)}
-  return out}
+/* ---------- import parsing ---------- */
+/* Turns pasted or screenshot text into a recipe. With ocr on, it also rejoins lines that wrapped on screen,
+   and a line of "---" marks where one screenshot ends and the next begins, so each is read on its own. */
+const H_ING=/^ingredients?\b[^.]{0,25}$/,H_STEP=/^(instructions|directions|method|steps|preparation|how to make it)\b[^.]{0,20}$/;
+const STEPNO=/^(step\s*)?\d{1,2}([.):]\s*|\s+(?=[A-Z]))/i;
+function parseText(t,ocr){
+  const out={title:'',ingredients:[],steps:[],servings:'',time:''};
+  let mode='',blank=true,numbered=false,paras=[],any=false;
+  const push=(arr,s,join)=>{if(join&&arr.length)arr[arr.length-1]+=' '+s;else arr.push(s)};
+  for(const raw of t.split('\n')){
+    if(ocr&&raw.trim()==='---'){mode='';blank=true;continue}
+    const bullet=/^\s*[•·●○◦\-*▢□☐]/.test(raw);
+    const l=raw.replace(/^[\s•·●○◦\-*▢□☐]+/,'').replace(/^[oO0e©@]\s+(?=[\d½⅓⅔¼¾⅛])/,'').trim();
+    if(!l){blank=true;continue}
+    const low=l.toLowerCase(),wasBlank=blank;blank=false;
+    if(H_ING.test(low)){mode='i';continue}
+    if(H_STEP.test(low)){mode='s';numbered=false;continue}
+    /* "Serves 4 · Total time: 35 minutes" can share one line, so look for both */
+    let m,meta=false;
+    if(!out.servings&&(m=low.match(/^(serves|servings|yield|makes)[:\s]+(\d+)/))){out.servings=m[2];meta=true}
+    if(!out.time&&(m=l.match(/(?:^|[\s·•|-])(total time|cook time|prep time|time)[:\s]+(\d[\w\s]*?(?:min(?:ute)?s?|hours?|hrs?)\b)/i))&&(meta||m.index<3)){out.time=m[2];meta=true}
+    if(meta)continue;
+    if(!any&&!mode&&!out.title&&l.length<=60&&!QRE.test(l)){out.title=l;continue}
+    any=true;
+    const isQty=QRE.test(l)&&l.length<90;
+    if(!mode&&ocr&&(bullet||isQty))mode='i';
+    if(mode==='i'){
+      /* on a screenshot, a wrapped ingredient carries on in lower case without an amount */
+      const cont=ocr&&!bullet&&!isQty&&!wasBlank&&/^[a-z(]/.test(l);
+      push(out.ingredients,l,cont)}
+    else if(mode==='s'||ocr){
+      const isNo=STEPNO.test(l)&&(mode==='s'||!isQty)||/^(step\s*)?\d{1,2}[.):]\s/i.test(l);if(isNo)numbered=true;
+      const s=l.replace(STEPNO,'');
+      if(ocr){push(out.steps,s,!isNo&&out.steps.length&&(numbered||!wasBlank));push(paras,s,!wasBlank&&paras.length)}
+      else out.steps.push(s)}
+    else if(isQty)out.ingredients.push(l);else if(l.length>25)out.steps.push(l)}
+  /* no step numbers on screen: fall back to one step per paragraph */
+  if(ocr&&!numbered&&paras.length>1)out.steps=paras;
+  return (out.title||out.ingredients.length||out.steps.length)?out:null}
+/* tidy what the text reader saw: drop the status bar, address bar, ads and stray symbols, and fix
+   the usual misreads (a checkbox read as "[1", ½ read as %, a capital I read as |) */
+function cleanOCR(t){let source='';
+  const lines=t.split('\n').map(s=>{
+    s=s.replace(/\|(?=[a-z])/g,'I').replace(/[|_~]+/g,' ').replace(/\s{2,}/g,' ').trim();
+    s=s.replace(/^(\[\]|\[1\]|\[1(?=[\d%½¼¾⅓⅔ ])|[□☐▢]|HE\))\s*/,'• ');
+    s=s.replace(/^(•\s)?%\s?/,'$1½ ').replace(/[\s©<>¢@~+=«»]+$/,'');
+    return s}).filter(s=>{
+    if(!s)return true;
+    const letters=(s.match(/[a-z]/gi)||[]).length;
+    if(/^\d{1,2}[:.]\d{2}\b/.test(s)&&letters<6)return false;
+    const dom=s.match(/^(?:https?:\/\/)?(?:www\.)?([a-z0-9-]+\.(?:com|net|org|co|co\.uk|ca|blog|io|recipes|kitchen))(\/\S*)?$/i);
+    if(dom){source=source||dom[1].toLowerCase();return false}
+    if(/ad ?ends|learn mo|\bad\s*[:(]|sponsored|advertis|all rights reserved|member fdic|privacy policy|cookie/i.test(s))return false;
+    if((s.match(/[^\w\s.,'’()½¼¾⅓⅔-]/g)||[]).length>letters/3)return false;
+    if(letters>=3&&s===s.toUpperCase()&&!H_ING.test(s.toLowerCase())&&!H_STEP.test(s.toLowerCase()))return false;
+    return letters>=3}).join('\n').replace(/\n{3,}/g,'\n\n').trim();
+  return {text:lines,source}}
+/* ---------- end import parsing ---------- */
+
+/* ---------- screenshots: on-device text recognition (Tesseract.js) ---------- */
+const OCRJS='https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
+let ocrW=null,ocrBusy=false,ocrLog=()=>{};
+function loadScript(src){return new Promise((ok,no)=>{if(self.Tesseract)return ok();const s=document.createElement('script');s.src=src;s.onload=ok;s.onerror=no;document.head.appendChild(s)})}
+async function ocrWorker(){if(ocrW)return ocrW;await loadScript(OCRJS);
+  ocrW=await Tesseract.createWorker('eng',1,{logger:m=>ocrLog(m)});return ocrW}
+/* upscale small images, grey them, and flip dark-mode screenshots to dark-on-light, which reads far better */
+async function prep(file){const bmp=await createImageBitmap(file);const k=bmp.width<1000?2:1;
+  const c=document.createElement('canvas');c.width=bmp.width*k;c.height=bmp.height*k;const x=c.getContext('2d');
+  x.imageSmoothingQuality='high';x.drawImage(bmp,0,0,c.width,c.height);
+  const d=x.getImageData(0,0,c.width,c.height),p=d.data;let sum=0;
+  for(let i=0;i<p.length;i+=4){const g=.299*p[i]+.587*p[i+1]+.114*p[i+2];p[i]=p[i+1]=p[i+2]=g;sum+=g}
+  if(sum/(p.length/4)<110)for(let i=0;i<p.length;i+=4)p[i]=p[i+1]=p[i+2]=255-p[i];
+  x.putImageData(d,0,0);return c}
+function ocrStatus(m,busy){S.ocr=m;ocrBusy=!!busy;const e=$('ocrMsg');if(e)e.textContent=m;document.querySelector('.fbtn')?.setAttribute('aria-disabled',ocrBusy)}
+async function readShots(files){files=[...files].filter(f=>f.type.startsWith('image/'));if(!files.length||ocrBusy)return;
+  if(S.view==='edit'&&$('fT'))S.draft=readForm();
+  const out=[];let n=0,source='';
+  ocrLog=m=>{if(m.status==='recognizing text')ocrStatus('Reading screenshot '+n+' of '+files.length+'… '+Math.round(m.progress*100)+'%',true)};
+  try{ocrStatus('Getting the text reader ready… the first time takes a few seconds',true);const w=await ocrWorker();
+    for(const f of files){n++;ocrStatus('Reading screenshot '+n+' of '+files.length+'…',true);const {data}=await w.recognize(await prep(f));
+      const c=cleanOCR(data.text);if(c.text)out.push(c.text);source=source||c.source}
+  }catch(e){ocrStatus(navigator.onLine?'Couldn’t read that image. Try a clearer screenshot.':'Couldn’t load the text reader. Connect to the internet the first time you use it.');return}
+  if(!out.length){ocrStatus('No text found in those screenshots.');return}
+  S.paste=[S.paste,...out].filter(Boolean).join('\n---\n');S.pasteOCR=true;
+  if(S.view!=='edit')return;
+  const p=parseText(S.paste,true)||{};
+  if(source&&!S.draft.source)p.source=source;
+  if(S.draft.title)delete p.title;
+  S.draft={...S.draft,...Object.fromEntries(Object.entries(p).filter(([k,v])=>v&&v.length))};
+  const missing=[!S.draft.title&&'a title',!(S.draft.ingredients||[]).length&&'ingredients',!(S.draft.steps||[]).length&&'steps'].filter(Boolean);
+  ocrStatus('Read '+files.length+' screenshot'+(files.length>1?'s':'')+'. '+(missing.length?'Still needs '+missing.join(', ').replace(/, ([^,]*)$/,' and $1')+': type it in, or add another screenshot. ':'')+'Check the fields below, then save. The text it read is in the box below.');
+  render();flash('Filled in from screenshot — check it over');if(!S.draft.title)$('fT')?.focus()}
+main.addEventListener('change',e=>{if(e.target.id==='shotIn'){readShots(e.target.files);e.target.value=''}});
+/* pasting an image (on a computer, or an iPad with a keyboard) reads it too */
+document.addEventListener('paste',e=>{if(S.view!=='edit'||!$('shotIn'))return;const fs=[...(e.clipboardData?.files||[])].filter(f=>f.type.startsWith('image/'));if(fs.length){e.preventDefault();readShots(fs)}});
 
 let wake=null;
 async function setWake(on){try{if(on&&navigator.wakeLock)wake=await navigator.wakeLock.request('screen');else if(wake){await wake.release();wake=null}}catch(e){}}
@@ -260,7 +351,7 @@ function go(v,extra={}){Object.assign(S,{view:v,del:false},extra);render();scrol
 
 main.addEventListener('click',e=>{
   const b=e.target.closest('[data-a]');if(!b)return;const a=b.dataset.a,r=R[S.id];
-  if(a==='new')go('edit',{draft:{id:uid(),tags:S.tag?[S.tag]:[]}});
+  if(a==='new')go('edit',{draft:{id:uid(),tags:S.tag?[S.tag]:[]},paste:'',pasteOCR:false,ocr:''});
   else if(a==='open')go('detail',{id:b.dataset.id,scale:null,cook:false,done:[]});
   else if(a==='list'){setWake(false);go('list',{cook:false})}
   else if(a==='fav'){S.fav=!S.fav;render()}
@@ -273,7 +364,7 @@ main.addEventListener('click',e=>{
   else if(a==='toG'&&r){const base=+r.servings||0,k=base&&S.scale?S.scale/base:1;
     const add=(r.ingredients||[]).filter(l=>!/^#/.test(l)).map(l=>{const s=scaleLine(l,k);return {t:(s.q?s.q+' ':'')+s.rest.trim(),done:false,from:r.title}});
     putG([...G,...add]);flash(add.length+' items added to your grocery list')}
-  else if(a==='parse'){const p=parseText($('pasteIn').value);if(!p){flash('Paste a recipe first');return}
+  else if(a==='parse'){S.paste=$('pasteIn').value;const p=parseText(S.paste,S.pasteOCR);if(!p){flash('Paste a recipe first');return}
     S.draft={...readForm(),...Object.fromEntries(Object.entries(p).filter(([k,v])=>v&&v.length))};render();flash('Filled in — check it over, then save')}
   else if(a==='save'){const d=readForm();if(!d.title){flash('Give the recipe a title');$('fT').focus();return}
     putRecipe({...(R[d.id]||{}),...d});go('detail',{id:d.id,draft:null,scale:null,done:[]})}
@@ -287,7 +378,7 @@ main.addEventListener('click',e=>{
 });
 main.addEventListener('submit',e=>{if(e.target.id!=='gForm')return;e.preventDefault();const v=$('gIn').value.trim();if(!v)return;
   putG([...G,{t:v,done:false}]);setTimeout(()=>$('gIn')?.focus(),0)});
-main.addEventListener('input',e=>{if(S.view==='edit'&&e.target.id?.startsWith('f'))S.draft=readForm()});
+main.addEventListener('input',e=>{if(S.view!=='edit')return;if(e.target.id==='pasteIn')S.paste=e.target.value;else if(e.target.id?.startsWith('f'))S.draft=readForm()});
 $('q').addEventListener('input',()=>{if(S.view!=='list'){S.view='list'}render()});
 $('tR').addEventListener('click',()=>go('list'));
 $('tG').addEventListener('click',()=>go('grocery'));
