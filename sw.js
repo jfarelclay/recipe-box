@@ -1,29 +1,61 @@
-// Offline cache for the Recipe Box app. Bump VERSION after changing any file.
-const VERSION = 'rb-v1.2.0';
-const SHELL = ['./', './index.html', './manifest.webmanifest', './icon.svg', './icon-180.png', './icon-192.png', './icon-512.png'];
+// Offline copy of Recipe Box: opens instantly from the copy saved on the device and
+// refreshes it in the background. The publish workflow stamps __BUILD__ with the
+// version, so each publish gets a fresh cache and the old one is cleared (no manual bumping).
+const VERSION = '__BUILD__';
+const CACHE = 'recipe-box-' + VERSION;
+const SCOPE = new URL('./', self.location).href;
+const PAGE = SCOPE;                                   // the app is one page: ./ and ./index.html share one saved copy
+const SHELL = ['./', 'manifest.webmanifest', 'icon.svg', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
+const STATIC_HOSTS = ['fonts.googleapis.com', 'fonts.gstatic.com', 'cdn.jsdelivr.net'];
+
 self.addEventListener('install', e => {
-  // cache: 'reload' skips the browser's HTTP cache so a new version never caches old files
-  e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
+  e.waitUntil((async () => {
+    const c = await caches.open(CACHE);
+    await Promise.all(SHELL.map(p => {
+      const url = new URL(p, SCOPE).href;
+      return fetch(new Request(url, { cache: 'reload' })).then(r => r.ok && c.put(url, r)).catch(() => {});
+    }));
+    await self.skipWaiting();
+  })());
 });
+
 self.addEventListener('activate', e => {
-  e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== VERSION).map(k => caches.delete(k)))).then(() => self.clients.claim()));
+  e.waitUntil((async () => {
+    for (const k of await caches.keys()) if (k !== CACHE) await caches.delete(k);   // also clears the old hand-numbered caches
+    await self.clients.claim();
+  })());
 });
+
 self.addEventListener('fetch', e => {
   const req = e.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
-  // App page: always ask the network first (bypassing the HTTP cache), fall back to the cached copy offline.
-  if (req.mode === 'navigate') {
-    e.respondWith(fetch(req.url, { cache: 'no-store' }).then(r => {
-      if (r.ok) { const c = r.clone(); caches.open(VERSION).then(x => x.put('./index.html', c)); }
-      return r;
-    }).catch(() => caches.match('./index.html')));
+  if (url.pathname.endsWith('/version.json')) return;                // update checks always go to the network
+
+  // The app page: saved copy at once, refreshed in the background.
+  // An update tap (…?v=new) waits for the network so the new version loads.
+  if (req.mode === 'navigate' && url.href.startsWith(SCOPE)) {
+    e.respondWith((async () => {
+      const c = await caches.open(CACHE);
+      const fresh = fetch(new Request(PAGE, { cache: 'no-cache' }))
+        .then(r => { if (r.ok) c.put(PAGE, r.clone()); return r; })
+        .catch(() => null);
+      const saved = await c.match(PAGE);
+      if (url.searchParams.has('v') || !saved) return (await fresh) || saved || new Response('Recipe Box is offline and has not been saved on this device yet.', { status: 503 });
+      e.waitUntil(fresh);
+      return saved;
+    })());
     return;
   }
-  // Fonts and icons: cache first.
-  if (url.origin === location.origin || /^(fonts\.(googleapis|gstatic)\.com|cdn\.jsdelivr\.net)$/.test(url.hostname)) {
-    e.respondWith(caches.match(req).then(hit => hit || fetch(req).then(r => { if (!r.ok) return r;
-      const c = r.clone(); caches.open(VERSION).then(x => x.put(req, c)); return r;
-    })));
-  }
+
+  // Icons, manifest and fonts: saved copy first, saved on first use.
+  if (!url.href.startsWith(SCOPE) && !STATIC_HOSTS.includes(url.hostname)) return;
+  e.respondWith((async () => {
+    const c = await caches.open(CACHE);
+    const hit = await c.match(req, { ignoreSearch: url.href.startsWith(SCOPE) });
+    if (hit) return hit;
+    const r = await fetch(req);
+    if (r.ok || r.type === 'opaque') c.put(req, r.clone());
+    return r;
+  })());
 });
