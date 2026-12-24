@@ -153,7 +153,7 @@ footer summary{font-weight:700;cursor:pointer;min-height:36px}
 
 <script>
 {
-const APPV='1.2.0';
+const APPV='1.3.0';
 const $=i=>document.getElementById(i);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const main=$('main');
@@ -281,7 +281,59 @@ const BULLET=/^\s*[•·●○◦\-*▢□☐]/,SECTION=l=>H_ING.test(l.trim().t
    byline and so on: keep only amounts, bullets and numbered steps from it. */
 function dropIntro(t){return t.split('\n---\n').map(c=>{const L=c.split('\n'),i=L.findIndex(SECTION);if(i<1)return c;
   return [...L.slice(0,i).filter(l=>/^title:|^(serves|servings|yield|makes)\b|\b(total|cook|prep) time\b/i.test(l.trim())||BULLET.test(l)||QRE.test(l.trim())||/^(step\s*)?\d{1,2}[.):]\s/i.test(l.trim())),...L.slice(i)].join('\n')}).join('\n---\n')}
+/* ---- screenshots: each one ("---" between them) is read on its own, then they're put in order
+   (title, ingredients, then instructions by step number) and merged, so the order they were picked in
+   doesn't matter and a step that shows on two overlapping screenshots is kept once, in its fullest form. */
+const STEPDOT=/^(?:step\s*)?(\d{1,2})[.)]\s+/i,STEPANY=/^(?:step\s*)?(\d{1,2})(?:[.):]\s*|\s+(?=[A-Z]))/i;
+const META=(l,o)=>{const low=l.toLowerCase();let m,hit=false;
+  if(!o.servings&&(m=low.match(/^(serves|servings|yield|makes)[:\s]+(\d+)/))){o.servings=m[2];hit=true}
+  if(!o.time&&(m=l.match(/(?:^|[\s·•|-])(total time|cook time|prep time|time)[:\s]+(\d[\w\s]*?(?:min(?:ute)?s?|hours?|hrs?)\b)/i))&&(hit||m.index<3)){o.time=m[2];hit=true}
+  return hit};
+function parseShot(txt){
+  const o={title:'',ing:[],steps:[],lead:[],paras:[],servings:'',time:''};
+  let mode='',blank=true,cur=null,headed=false;
+  for(const raw of dropIntro(txt).split('\n')){
+    const tm=raw.match(/^\s*title:\s*(.+)/i);if(tm){o.title=tm[1].trim();continue}
+    const bullet=BULLET.test(raw);
+    const l=raw.replace(/^[\s•·●○◦\-*▢□☐]+/,'').replace(/^[oO0e©@]\s+(?=[\d½⅓⅔¼¾⅛])/,'').trim();
+    if(!l){blank=true;continue}
+    const low=l.toLowerCase(),wasBlank=blank;blank=false;
+    if(H_ING.test(low)){mode='i';headed=true;continue}
+    if(H_STEP.test(low)){mode='s';headed=true;cur=null;continue}
+    if(META(l,o))continue;
+    const isQty=QRE.test(l)&&l.length<90;
+    const sn=mode==='i'?null:(mode==='s'?l.match(STEPANY):l.match(STEPDOT));
+    if(sn){mode='s';cur={n:+sn[1],t:l.replace(STEPANY,'')};o.steps.push(cur);continue}
+    if(mode==='i'||(!mode&&(bullet||isQty))){mode='i';
+      /* a wrapped ingredient carries on in lower case without an amount */
+      if(!bullet&&!isQty&&!wasBlank&&/^[a-z(]/.test(l)&&o.ing.length)o.ing[o.ing.length-1]+=' '+l;else o.ing.push(l);continue}
+    if(cur){cur.t+=' '+l;continue}
+    /* text before the first step number: a step carried over from the last screenshot, or unnumbered steps */
+    if(mode==='s'||l.length>25||o.paras.length){mode=mode||'s';if(wasBlank||!o.paras.length)o.paras.push(l);else o.paras[o.paras.length-1]+=' '+l}}
+  if(o.steps.length){o.lead=o.paras;o.paras=[]}
+  o.key=o.title?0:o.ing.length?1:o.steps.length?2+o.steps[0].n/100:o.paras.length?2.99:3;
+  return o}
+function parseOCR(t){
+  const shots=t.split(/\n---\n/).map(parseShot).map((o,i)=>({...o,i})).sort((a,b)=>a.key-b.key||a.i-b.i);
+  const out={title:'',ingredients:[],steps:[],servings:'',time:''},num=new Map(),free=[];
+  const key=s=>s.toLowerCase().replace(/[^a-z]/g,'');
+  /* the same line on two overlapping screenshots: keep one, the longer if one was cut off */
+  const addUnique=(arr,s)=>{const k=key(s);if(k.length<3)return;
+    const j=arr.findIndex(x=>{const q=key(x);return q===k||(Math.min(q.length,k.length)>=10&&(q.startsWith(k)||k.startsWith(q)))});
+    if(j<0)arr.push(s);else if(s.length>arr[j].length)arr[j]=s};
+  const ends=s=>/[.!?)]$/.test(s.trim());
+  for(const o of shots){
+    out.title=out.title||o.title;out.servings=out.servings||o.servings;out.time=out.time||o.time;
+    o.ing.forEach(s=>addUnique(out.ingredients,s));
+    if(o.steps.length){
+      const lead=o.lead.join(' ').trim(),prev=o.steps[0].n-1;
+      if(lead&&prev>=1){if(!num.has(prev))num.set(prev,lead);else if(!ends(num.get(prev))&&!key(num.get(prev)).endsWith(key(lead)))num.set(prev,num.get(prev)+' '+lead)}
+      for(const s of o.steps){const t=s.t.trim();if(!num.has(s.n)||t.length>num.get(s.n).length)num.set(s.n,t)}}
+    o.paras.forEach(s=>addUnique(free,s))}
+  out.steps=[...[...num.keys()].sort((a,b)=>a-b).map(n=>num.get(n)),...free];
+  return (out.title||out.ingredients.length||out.steps.length)?out:null}
 function parseText(t,ocr){
+  if(ocr)return parseOCR(t);
   const out={title:'',ingredients:[],steps:[],servings:'',time:''};
   let mode='',blank=true,numbered=false,paras=[],any=false;
   const push=(arr,s,join)=>{if(join&&arr.length)arr[arr.length-1]+=' '+s;else arr.push(s)};
@@ -322,8 +374,9 @@ function parseText(t,ocr){
 function cleanOCR(t){let source='';
   const lines=t.split('\n').map(s=>{
     s=s.replace(/\|(?=[a-z])/g,'I').replace(/[|_~]+/g,' ').replace(/\s{2,}/g,' ').trim();
-    s=s.replace(/^(\(0(?=\s)|\(O(?=\s)|\[\]|\[1\]|\[1(?=[\d%½¼¾⅓⅔ ])|[□☐▢]|HE\))\s*/,'• ');
-    s=s.replace(/^(•\s)?%\s?/,'$1½ ').replace(/[\s©<>¢@~+=«»]+$/,'');
+    s=s.replace(/^(\(0(?=\s)|\(O(?=\s)|\[\s?\]|\[1\]|\[1(?=[\d%»½¼¾⅓⅔ ])|[□☐▢]|HE\))\s*/,'• ');
+    /* ½ often reads as % or », and ¼ as w, right before a unit */
+    s=s.replace(/^(•\s)?[%»]\s?/,'$1½ ').replace(/^(•\s)?[wW]\s(?=(cups?|teaspoons?|tsp|tablespoons?|tbsp|pounds?|lbs?|ounces?|oz)\b)/,'$1¼ ').replace(/[\s©<>¢@~+=«»]+$/,'');
     return s}).filter(s=>{
     if(!s)return true;
     const letters=(s.match(/[a-z]/gi)||[]).length;
@@ -342,9 +395,7 @@ function cleanOCR(t){let source='';
 function headingOf(lines){
   const tidy=s=>{s=s.replace(/\|(?=[a-z])/g,'I').replace(/[|_~]+/g,' ').replace(/\s{2,}/g,' ').trim().replace(/[\s©<>¢@~+=«»:,;-]+$/,'');
     return s===s.toUpperCase()?s.toLowerCase().replace(/\b[a-z]/g,c=>c.toUpperCase()):s};
-  const L=(lines||[]).map(l=>{const hs=(l.words||[]).map(w=>w.bbox.y1-w.bbox.y0).sort((a,b)=>a-b);
-    const h=Math.min(l.rowAttributes?.row_height||Infinity,hs[hs.length>>1]||Infinity);
-    return {raw:l.text.trim(),t:tidy(l.text),h,c:l.confidence}}).filter(l=>isFinite(l.h)&&l.raw);
+  const L=(lines||[]).map(l=>({...l,t:tidy(l.raw)})).filter(l=>isFinite(l.h)&&l.raw);
   const letters=s=>(s.match(/[a-z]/gi)||[]).length;
   const body=L.filter(l=>letters(l.t)>=12).map(l=>l.h).sort((a,b)=>a-b);if(body.length<3)return null;
   const med=body[body.length>>1];
@@ -355,7 +406,37 @@ function headingOf(lines){
   let s=b,e=b;const near=l=>l&&ok(l)&&Math.abs(l.h-L[b].h)<=L[b].h*.15;
   while(e-b<2&&near(L[e+1]))e++;while(b-s<2&&near(L[s-1]))s--;
   const part=L.slice(s,e+1);
-  return {title:part.map(l=>l.t).join(' '),lines:part.map(l=>l.raw),ratio:L[b].h/med}}
+  return {title:part.map(l=>l.t).join(' '),lines:part,ratio:L[b].h/med}}
+/* Layout clean-up, before any text is parsed. Recipe text sits on the page's plain background; ads sit on
+   colored or photo backgrounds, sticky ads and buttons float in the bottom strip cut off from the text above,
+   and the site's logo, address bar and buttons repeat at the top or bottom of every screenshot. */
+const lkey=s=>s.toLowerCase().replace(/[^a-z]/g,'');
+function screenLines(lines,img){const {gray,rgb,w,h,bg}=img;
+  return (lines||[]).map(l=>{const b=l.bbox;let tot=0,near=0,ct=0,col=0;
+    const lh=b.y1-b.y0,step=Math.max(1,Math.round(lh/20)),p=Math.max(4,Math.round(lh*.35));
+    /* the margin around the line, not the line itself: bold headings fill their own box with ink */
+    const X0=Math.max(0,b.x0-p),X1=Math.min(w-1,b.x1+p),Y0=Math.max(0,b.y0-p),Y1=Math.min(h-1,b.y1+p);
+    for(let y=Y0;y<=Y1;y+=step)for(let x=X0;x<=X1;x+=step){const i=y*w+x;
+      if(y>=b.y0&&y<b.y1&&x>=b.x0&&x<b.x1){ct++;const r=rgb[i*4],g=rgb[i*4+1],u=rgb[i*4+2];if(Math.max(r,g,u)-Math.min(r,g,u)>60)col++}
+      else{tot++;if(Math.abs(gray[i]-bg)<25)near++}}
+    const hs=(l.words||[]).map(x=>x.bbox.y1-x.bbox.y0).sort((a,c)=>a-c);
+    const real=(l.words||[]).filter(x=>(x.text.match(/[a-z]/gi)||[]).length>=3);
+    return {raw:l.text.trim(),x0:b.x0,y0:b.y0,y1:b.y1,yc:b.y0/h,
+      h:Math.min(l.rowAttributes?.row_height||Infinity,hs[hs.length>>1]||Infinity),
+      c:real.length?real.reduce((a,x)=>a+x.confidence,0)/real.length:l.confidence,
+      near:tot?near/tot:0,col:ct?col/ct:0}}).filter(l=>l.raw)}
+function keepLines(shots){
+  /* text that sits in the top or bottom fifth of two or more screenshots is the site's own chrome */
+  const seen=new Map();
+  for(const s of shots)for(const k of new Set(s.lines.filter(l=>l.yc<.2||l.yc>.8).map(l=>lkey(l.raw)).filter(k=>k.length>=4)))seen.set(k,(seen.get(k)||0)+1);
+  for(const s of shots){
+    let L=s.lines.filter(l=>l.near>=.75&&l.col<=.35&&l.c>=45&&!((l.yc<.2||l.yc>.8)&&seen.get(lkey(l.raw))>1));
+    const med=[...L.map(l=>l.y1-l.y0)].sort((a,b)=>a-b)[L.length>>1]||40;
+    /* the bottom strip: keep a line only if it carries straight on from the text above it */
+    const K=[];for(const l of L){const last=K[K.length-1];if(l.yc<=.82||(last&&l.y0-last.y1<=med*1.5))K.push(l)}
+    s.kept=L=K;
+    /* a gap taller than a line means a new paragraph or list item */
+    s.text=L.map((l,i)=>(i&&l.y0-L[i-1].y1>med*1.1?'\n':'')+l.raw).join('\n')}}
 /* ---------- end import parsing ---------- */
 
 /* ---------- screenshots: on-device text recognition (Tesseract.js) ---------- */
@@ -368,23 +449,34 @@ async function ocrWorker(){if(ocrW)return ocrW;await loadScript(OCRJS);
 async function prep(file){const bmp=await createImageBitmap(file);const k=bmp.width<1000?2:1;
   const c=document.createElement('canvas');c.width=bmp.width*k;c.height=bmp.height*k;const x=c.getContext('2d');
   x.imageSmoothingQuality='high';x.drawImage(bmp,0,0,c.width,c.height);
-  const d=x.getImageData(0,0,c.width,c.height),p=d.data;let sum=0;
+  const d=x.getImageData(0,0,c.width,c.height),p=d.data,rgb=new Uint8ClampedArray(p),gray=new Uint8Array(p.length/4);let sum=0;
   for(let i=0;i<p.length;i+=4){const g=.299*p[i]+.587*p[i+1]+.114*p[i+2];p[i]=p[i+1]=p[i+2]=g;sum+=g}
-  if(sum/(p.length/4)<110)for(let i=0;i<p.length;i+=4)p[i]=p[i+1]=p[i+2]=255-p[i];
-  x.putImageData(d,0,0);return c}
+  const inv=sum/(p.length/4)<110,hist=new Uint32Array(256);
+  for(let i=0,j=0;i<p.length;i+=4,j++){if(inv)p[i]=p[i+1]=p[i+2]=255-p[i];gray[j]=p[i];hist[gray[j]]++}
+  x.putImageData(d,0,0);
+  /* the page background is the most common shade */
+  let bg=0;for(let v=1;v<256;v++)if(hist[v]>hist[bg])bg=v;
+  return {c,gray,rgb,w:c.width,h:c.height,bg}}
 function ocrStatus(m,busy){S.ocr=m;ocrBusy=!!busy;const e=$('ocrMsg');if(e)e.textContent=m;document.querySelector('.fbtn')?.setAttribute('aria-disabled',ocrBusy)}
 async function readShots(files){files=[...files].filter(f=>f.type.startsWith('image/'));if(!files.length||ocrBusy)return;
   if(S.view==='edit'&&$('fT'))S.draft=readForm();
-  const out=[];let n=0,source='',head=null;
+  const out=[],shots=[];let n=0,source='',head=null;
   ocrLog=m=>{if(m.status==='recognizing text')ocrStatus('Reading screenshot '+n+' of '+files.length+'… '+Math.round(m.progress*100)+'%',true)};
   try{ocrStatus('Getting the text reader ready… the first time takes a few seconds',true);const w=await ocrWorker();
-    for(const f of files){n++;ocrStatus('Reading screenshot '+n+' of '+files.length+'…',true);const {data}=await w.recognize(await prep(f));
+    for(const f of files){n++;ocrStatus('Reading screenshot '+n+' of '+files.length+'…',true);const img=await prep(f);
+      const {data}=await w.recognize(img.c);shots.push({lines:screenLines(data.lines,img)})}
+    /* the site's name comes from the address bar, which is set aside as chrome below */
+    for(const s of shots)for(const l of s.lines){const m=l.yc<.25&&l.raw.match(/\b(?:www\.)?([a-z0-9-]{3,}\.(?:com|net|org|co\.uk|co|ca|blog|io|recipes|kitchen))\b/i);if(m&&!source)source=m[1].toLowerCase()}
+    keepLines(shots);
+    const site=s=>lkey(s.replace(/&/g,' and '));
+    for(const s of shots){
       /* take the heading's lines out of the text so they aren't read again as an ingredient or step */
-      const h=headingOf(data.lines);let txt=data.text;
-      if(h){for(const r of h.lines)txt=txt.replace(r,'');if(!head||h.ratio>head.ratio)head=h}
-      const c=cleanOCR(txt);if(c.text)out.push(c.text);source=source||c.source}
+      const h=headingOf(s.kept);let txt=s.text;
+      const c0=cleanOCR(txt);source=source||c0.source;
+      if(h&&!(source&&site(h.title)===site(source.split('.')[0]))){for(const l of h.lines)txt=txt.replace(l.raw,'');if(!head||h.ratio>head.ratio)head=h}
+      const c=cleanOCR(txt);if(c.text)out.push(c.text)}
     if(head&&!/^\s*title:/im.test(S.paste||''))out[0]='Title: '+head.title+'\n'+(out[0]||'');
-  }catch(e){ocrStatus(navigator.onLine?'Couldn’t read that image. Try a clearer screenshot.':'Couldn’t load the text reader. Connect to the internet the first time you use it.');return}
+  }catch(e){console.error(e);ocrStatus(navigator.onLine?'Couldn’t read that image. Try a clearer screenshot.':'Couldn’t load the text reader. Connect to the internet the first time you use it.');return}
   if(!out.join('').trim()){ocrStatus('No text found in those screenshots.');return}
   S.paste=[S.paste,...out].filter(Boolean).join('\n---\n');S.pasteOCR=true;
   if(S.view!=='edit')return;
